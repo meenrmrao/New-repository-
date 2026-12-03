@@ -1,5 +1,5 @@
 
-name: RAJA CODE STUDIO v4.5.0 - Android APK Build
+name: RAJA CODE STUDIO v4.5.0 - Auto Extract and APK Build
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build and Verify Android APK
+    name: Extract, Build and Upload APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -34,61 +34,89 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK Packages
+      - name: Install Android SDK
         run: |
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Locate Android Project Automatically
+      - name: Extract Uploaded Source ZIP
         shell: bash
         run: |
-          mapfile -t SETTINGS_FILES < <(
-            find . -type f \
+          set -e
+
+          ZIP=$(find . -maxdepth 2 -type f \
+            -name 'RAJA-CODE-STUDIO-v4.5.0-AUTONOMOUS-GITHUB-APK.zip' \
+            -not -path './.git/*' | head -1)
+
+          if [ -z "$ZIP" ]; then
+            echo "Source ZIP not found in repository."
+            find . -maxdepth 3 -type f | head -150
+            exit 1
+          fi
+
+          mkdir -p _android_source
+          unzip -oq "$ZIP" -d _android_source
+
+          echo "Source ZIP extracted successfully."
+          find _android_source -maxdepth 3 -type f | head -100
+
+      - name: Locate Android Project
+        shell: bash
+        run: |
+          set -e
+
+          mapfile -t FILES < <(
+            find _android_source -type f \
               \( -name settings.gradle -o -name settings.gradle.kts \) \
               -not -path '*/.gradle/*' \
               -not -path '*/build/*' | sort
           )
 
-          PROJECT_DIR=""
+          PROJECT=""
 
-          for FILE in "${SETTINGS_FILES[@]}"; do
+          for FILE in "${FILES[@]}"; do
             DIR=$(dirname "$FILE")
 
             if [ -f "$DIR/app/build.gradle" ] || \
                [ -f "$DIR/app/build.gradle.kts" ]; then
-              PROJECT_DIR="$DIR"
+              PROJECT="$DIR"
               break
             fi
           done
 
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "Android Gradle project not found."
-            echo "Repository files:"
-            find . -maxdepth 4 -type f | head -200
+          if [ -z "$PROJECT" ]; then
+            echo "Android Gradle project not found inside ZIP."
+            echo "Gradle files found:"
+            find _android_source -type f \
+              \( -name '*.gradle' -o -name '*.gradle.kts' \)
             exit 1
           fi
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found Android project: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Android project found: $PROJECT"
 
       - name: Verify Android Project
-        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          test -f app/src/main/AndroidManifest.xml
-          test -f build.gradle || test -f build.gradle.kts
-          test -f settings.gradle || test -f settings.gradle.kts
-          test -f app/build.gradle || test -f app/build.gradle.kts
-          echo "Android project structure verified."
+          set -e
+          test -f "$PROJECT_DIR/settings.gradle" || \
+            test -f "$PROJECT_DIR/settings.gradle.kts"
 
-      - name: Read App Version
-        working-directory: ${{ env.PROJECT_DIR }}
-        shell: bash
-        run: |
-          echo "Checking app version..."
-          grep -nE 'versionCode|versionName' \
-            app/build.gradle app/build.gradle.kts 2>/dev/null || true
+          test -f "$PROJECT_DIR/build.gradle" || \
+            test -f "$PROJECT_DIR/build.gradle.kts"
+
+          test -f "$PROJECT_DIR/app/build.gradle" || \
+            test -f "$PROJECT_DIR/app/build.gradle.kts"
+
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+
+          echo "Android project verification passed."
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Prepare Monaco Assets
         working-directory: ${{ env.PROJECT_DIR }}
@@ -97,15 +125,12 @@ jobs:
             bash tools/vendor-monaco.sh
           fi
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
       - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
+          set -e
+
           if [ -f gradlew ]; then
             chmod +x gradlew
             ./gradlew --no-daemon assembleDebug --stacktrace
@@ -114,27 +139,27 @@ jobs:
           fi
 
       - name: Verify APK
-        id: verify_apk
+        id: apk
         shell: bash
         run: |
+          set -e
+
           APK=$(find "$PROJECT_DIR" -type f \
             -path '*/build/outputs/apk/*/*.apk' | head -1)
 
           if [ -z "$APK" ]; then
             echo "APK was not generated."
-            find "$PROJECT_DIR" -type f | grep -E 'build|apk' || true
             exit 1
           fi
 
-          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
-          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
           ls -lh "$APK"
           sha256sum "$APK"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RAJA-CODE-STUDIO-APK
-          path: ${{ steps.verify_apk.outputs.apk }}
+          name: RAJA-CODE-STUDIO-v4.5.0-APK
+          path: ${{ steps.apk.outputs.apk_path }}
           if-no-files-found: error
           retention-days: 30
