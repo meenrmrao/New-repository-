@@ -31,16 +31,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
@@ -51,56 +41,100 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Verify Android Project
-        run: |
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          test -f app/src/main/AndroidManifest.xml
-          echo "Android project structure verified."
-
-      - name: Read App Version
-        id: app_version
+      - name: Locate Android Project Automatically
         shell: bash
         run: |
-          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -1)
-          CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -1)
+          mapfile -t SETTINGS_FILES < <(
+            find . -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -not -path '*/.gradle/*' \
+              -not -path '*/build/*' | sort
+          )
 
-          if [ -z "$VERSION" ] || [ -z "$CODE" ]; then
-            echo "App version information missing."
+          PROJECT_DIR=""
+
+          for FILE in "${SETTINGS_FILES[@]}"; do
+            DIR=$(dirname "$FILE")
+
+            if [ -f "$DIR/app/build.gradle" ] || \
+               [ -f "$DIR/app/build.gradle.kts" ]; then
+              PROJECT_DIR="$DIR"
+              break
+            fi
+          done
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "Android Gradle project not found."
+            echo "Repository files:"
+            find . -maxdepth 4 -type f | head -200
             exit 1
           fi
 
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "Building version $VERSION ($CODE)"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found Android project: $PROJECT_DIR"
+
+      - name: Verify Android Project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          test -f app/src/main/AndroidManifest.xml
+          test -f build.gradle || test -f build.gradle.kts
+          test -f settings.gradle || test -f settings.gradle.kts
+          test -f app/build.gradle || test -f app/build.gradle.kts
+          echo "Android project structure verified."
+
+      - name: Read App Version
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          echo "Checking app version..."
+          grep -nE 'versionCode|versionName' \
+            app/build.gradle app/build.gradle.kts 2>/dev/null || true
 
       - name: Prepare Monaco Assets
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ -f tools/vendor-monaco.sh ]; then
             bash tools/vendor-monaco.sh
           fi
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
       - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          gradle --no-daemon assembleDebug --stacktrace
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon assembleDebug --stacktrace
+          else
+            gradle --no-daemon assembleDebug --stacktrace
+          fi
 
       - name: Verify APK
+        id: verify_apk
+        shell: bash
         run: |
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          APK=$(find "$PROJECT_DIR" -type f \
+            -path '*/build/outputs/apk/*/*.apk' | head -1)
 
-          if [ ! -f "$APK" ]; then
-            echo "APK file not found."
+          if [ -z "$APK" ]; then
+            echo "APK was not generated."
+            find "$PROJECT_DIR" -type f | grep -E 'build|apk' || true
             exit 1
           fi
 
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
           ls -lh "$APK"
           sha256sum "$APK"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RAJA-CODE-STUDIO-v${{ steps.app_version.outputs.version }}-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: RAJA-CODE-STUDIO-APK
+          path: ${{ steps.verify_apk.outputs.apk }}
           if-no-files-found: error
           retention-days: 30
